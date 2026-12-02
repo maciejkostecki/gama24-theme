@@ -1256,3 +1256,133 @@ add_filter( 'woocommerce_available_payment_gateways', function ( $gateways ) {
     }
     return $gateways;
 } );
+
+// ==========================================================================
+// Gross ("brutto") prices on the admin order screen.
+// WooCommerce lists order items net + VAT; the shop's fiscal printer works in
+// gross amounts, so add a gross column to the items table and the order preview.
+// Display only: no tax settings or stored order data are changed.
+
+/**
+ * Gross figures for an order item: unit price, line total and VAT rate(s).
+ *
+ * @param WC_Order_Item $item Line item, shipping or fee.
+ * @return array|null
+ */
+function storefront_child_order_item_gross( $item ) {
+	if ( ! $item instanceof WC_Order_Item_Product && ! $item instanceof WC_Order_Item_Shipping && ! $item instanceof WC_Order_Item_Fee ) {
+		return null;
+	}
+
+	$qty   = max( 1, (float) $item->get_quantity() );
+	$tax   = (float) $item->get_total_tax();
+	$gross = (float) $item->get_total() + $tax;
+
+	$rates = array();
+	$taxes = $item->get_taxes();
+	foreach ( (array) ( $taxes['total'] ?? array() ) as $rate_id => $amount ) {
+		if ( '' === $amount ) {
+			continue;
+		}
+		$rates[] = rtrim( rtrim( number_format( (float) WC_Tax::get_rate_percent_value( $rate_id ), 2, ',', '' ), '0' ), ',' ) . '%';
+	}
+	$rates = array_unique( $rates );
+
+	$before_discount = null;
+	if ( $item instanceof WC_Order_Item_Product ) {
+		$subtotal_gross = (float) $item->get_subtotal() + (float) $item->get_subtotal_tax();
+		if ( wc_format_decimal( $subtotal_gross, 2 ) !== wc_format_decimal( $gross, 2 ) ) {
+			$before_discount = $subtotal_gross / $qty;
+		}
+	}
+
+	return array(
+		'qty'             => $qty,
+		'unit'            => $gross / $qty,
+		'unit_tax'        => $tax / $qty,
+		'line'            => $gross,
+		'line_tax'        => $tax,
+		'rates'           => $rates ? implode( ' + ', $rates ) : '0%',
+		'before_discount' => $before_discount,
+	);
+}
+
+/**
+ * HTML for the gross cell: "123,00 zł / w tym VAT 23% (23,00 zł)".
+ *
+ * @param WC_Order_Item $item  Order item.
+ * @param array         $args  wc_price() arguments (currency).
+ * @param bool          $lines Also show the line total when qty > 1.
+ * @return string
+ */
+function storefront_child_order_item_gross_html( $item, $args, $lines = true ) {
+	$g = storefront_child_order_item_gross( $item );
+	if ( ! $g ) {
+		return '';
+	}
+
+	$html  = '<strong>' . wc_price( $g['unit'], $args ) . '</strong>';
+	$html .= '<br><small>' . sprintf(
+		/* translators: 1: VAT rate, 2: VAT amount */
+		esc_html__( 'w tym VAT %1$s (%2$s)', 'storefront-child' ),
+		esc_html( $g['rates'] ),
+		wc_price( $g['unit_tax'], $args )
+	) . '</small>';
+
+	if ( null !== $g['before_discount'] ) {
+		$html .= '<br><small>' . esc_html__( 'przed rabatem:', 'storefront-child' ) . ' <del>' . wc_price( $g['before_discount'], $args ) . '</del></small>';
+	}
+
+	if ( $lines && $g['qty'] > 1 ) {
+		$html .= '<br><small>' . sprintf(
+			/* translators: 1: quantity, 2: gross line total, 3: VAT amount */
+			esc_html__( 'razem (%1$s szt.): %2$s, w tym VAT %3$s', 'storefront-child' ),
+			esc_html( wc_stock_amount( $g['qty'] ) ),
+			wc_price( $g['line'], $args ),
+			wc_price( $g['line_tax'], $args )
+		) . '</small>';
+	}
+
+	return $html;
+}
+
+add_action( 'woocommerce_admin_order_item_headers', 'storefront_child_admin_order_gross_header' );
+function storefront_child_admin_order_gross_header() {
+	echo '<th class="storefront-child-gross">' . esc_html__( 'Cena brutto', 'storefront-child' ) . '</th>';
+}
+
+// Runs for every row (products, shipping, fees, refunds), so always print a cell.
+add_action( 'woocommerce_admin_order_item_values', 'storefront_child_admin_order_gross_value', 10, 3 );
+function storefront_child_admin_order_gross_value( $product, $item, $item_id ) {
+	$html = '';
+	if ( $item instanceof WC_Order_Item ) {
+		$order = $item->get_order();
+		$html  = storefront_child_order_item_gross_html( $item, array( 'currency' => $order ? $order->get_currency() : '' ) );
+	}
+	echo '<td class="storefront-child-gross" width="1%">' . $html . '</td>';
+}
+
+add_filter( 'woocommerce_admin_order_preview_line_item_columns', 'storefront_child_admin_order_preview_gross_column' );
+function storefront_child_admin_order_preview_gross_column( $columns ) {
+	$new = array();
+	foreach ( $columns as $key => $label ) {
+		if ( 'tax' === $key || ( 'total' === $key && ! isset( $new['gross'] ) ) ) {
+			$new['gross'] = __( 'Cena brutto', 'storefront-child' );
+		}
+		$new[ $key ] = $label;
+	}
+	return $new;
+}
+
+add_filter( 'woocommerce_admin_order_preview_line_item_column_gross', 'storefront_child_admin_order_preview_gross_value', 10, 4 );
+function storefront_child_admin_order_preview_gross_value( $value, $item, $item_id, $order ) {
+	return storefront_child_order_item_gross_html( $item, array( 'currency' => $order->get_currency() ) );
+}
+
+add_action( 'admin_enqueue_scripts', 'storefront_child_admin_order_gross_styles', 20 );
+function storefront_child_admin_order_gross_styles() {
+	wp_add_inline_style(
+		'woocommerce_admin_styles',
+		'.woocommerce_order_items .storefront-child-gross, .wc-order-preview-table__column--gross { white-space: nowrap; }'
+	);
+}
